@@ -1,0 +1,212 @@
+# Full Privileged Access Audit
+# Run from elevated PowerShell.
+# Requires:
+# Install-Module ImportExcel
+# Install-Module Microsoft.Graph -Scope CurrentUser
+
+Import-Module ActiveDirectory
+Import-Module ImportExcel
+
+$ADCredentials = Get-Credential -Message "Enter domain admin credentials"
+
+$reportDate = (Get-Date).ToString("yyyy-MM-dd")
+$reportPath = "C:\Temp\FullPrivilegedAccessAudit_$reportDate.xlsx"
+
+if (-not (Test-Path "C:\Temp")) {
+    New-Item -ItemType Directory -Path "C:\Temp" | Out-Null
+}
+
+$privilegedGroups = @(
+    "Domain Admins",
+    "Enterprise Admins",
+    "Administrators",
+    "Backup Operators",
+    "Account Operators",
+    "Schema Admins"
+)
+
+# -----------------------------
+# 1. On-prem privileged AD groups
+# -----------------------------
+$ADPrivilegedMembers = foreach ($group in $privilegedGroups) {
+    Write-Progress -Activity "AD Privileged Group Audit" -Status "Checking $group"
+
+    try {
+        Get-ADGroupMember -Identity $group -Recursive -Credential $ADCredentials |
+        ForEach-Object {
+            $obj = Get-ADObject -Identity $_.DistinguishedName -Properties ObjectClass, SamAccountName, DisplayName, Enabled, LastLogonDate, PasswordLastSet, Description -Credential $ADCredentials
+
+            [PSCustomObject]@{
+                Source              = "On-Prem AD"
+                PrivilegedGroup     = $group
+                ObjectClass         = $obj.ObjectClass
+                SamAccountName      = $obj.SamAccountName
+                DisplayName         = $obj.DisplayName
+                Enabled             = $obj.Enabled
+                LastLogonDate       = $obj.LastLogonDate
+                PasswordLastSet     = $obj.PasswordLastSet
+                Description         = $obj.Description
+                DistinguishedName   = $obj.DistinguishedName
+            }
+        }
+    }
+    catch {
+        [PSCustomObject]@{
+            Source            = "On-Prem AD"
+            PrivilegedGroup   = $group
+            ObjectClass       = "ERROR"
+            SamAccountName    = ""
+            DisplayName       = ""
+            Enabled           = ""
+            LastLogonDate     = ""
+            PasswordLastSet   = ""
+            Description       = $_.Exception.Message
+            DistinguishedName = ""
+        }
+    }
+}
+
+# -----------------------------
+# 2. AD service account candidates
+# -----------------------------
+$ServiceAccountCandidates = Get-ADUser `
+    -LDAPFilter "(servicePrincipalName=*)" `
+    -Properties DisplayName, Enabled, LastLogonDate, PasswordLastSet, Description, ServicePrincipalName `
+    -Credential $ADCredentials |
+ForEach-Object {
+    [PSCustomObject]@{
+        Source              = "On-Prem AD"
+        SamAccountName      = $_.SamAccountName
+        DisplayName         = $_.DisplayName
+        Enabled             = $_.Enabled
+        LastLogonDate       = $_.LastLogonDate
+        PasswordLastSet     = $_.PasswordLastSet
+        Description         = $_.Description
+        ServicePrincipalName = ($_.ServicePrincipalName -join "; ")
+        DistinguishedName   = $_.DistinguishedName
+    }
+}
+
+# -----------------------------
+# 3. Local administrators on computers
+# -----------------------------
+$Computers = Get-ADComputer -Filter 'Enabled -eq $true' -Properties OperatingSystem -Credential $ADCredentials |
+    Where-Object { $_.OperatingSystem -like "*Windows*" }
+
+$LocalAdmins = foreach ($computer in $Computers) {
+    Write-Progress -Activity "Local Admin Audit" -Status "Checking $($computer.Name)"
+
+    try {
+        Invoke-Command -ComputerName $computer.Name -Credential $ADCredentials -ScriptBlock {
+            Get-LocalGroupMember -Group "Administrators" | ForEach-Object {
+                [PSCustomObject]@{
+                    ComputerName = $env:COMPUTERNAME
+                    LocalGroup   = "Administrators"
+                    Name         = $_.Name
+                    ObjectClass  = $_.ObjectClass
+                    PrincipalSource = $_.PrincipalSource
+                }
+            }
+        } -ErrorAction Stop
+    }
+    catch {
+        [PSCustomObject]@{
+            ComputerName     = $computer.Name
+            LocalGroup       = "Administrators"
+            Name             = "ERROR"
+            ObjectClass      = ""
+            PrincipalSource  = $_.Exception.Message
+        }
+    }
+}
+
+# -----------------------------
+# 4. Services running as domain/user accounts
+# -----------------------------
+$ServiceLogonAccounts = foreach ($computer in $Computers) {
+    Write-Progress -Activity "Service Account Usage Audit" -Status "Checking services on $($computer.Name)"
+
+    try {
+        Get-WmiObject Win32_Service -ComputerName $computer.Name -Credential $ADCredentials -ErrorAction Stop |
+        Where-Object {
+            $_.StartName -and
+            $_.StartName -notmatch "LocalSystem|LocalService|NetworkService"
+        } |
+        Select-Object `
+            @{Name="ComputerName";Expression={$computer.Name}},
+            Name,
+            DisplayName,
+            StartName,
+            State,
+            StartMode
+    }
+    catch {
+        [PSCustomObject]@{
+            ComputerName = $computer.Name
+            Name         = "ERROR"
+            DisplayName  = ""
+            StartName    = $_.Exception.Message
+            State        = ""
+            StartMode    = ""
+        }
+    }
+}
+
+# -----------------------------
+# 5. Microsoft tenant Global Admins
+# -----------------------------
+$TenantGlobalAdmins = @()
+
+try {
+    Import-Module Microsoft.Graph.Authentication
+    Import-Module Microsoft.Graph.Identity.DirectoryManagement
+
+    Connect-MgGraph -Scopes "RoleManagement.Read.Directory", "Directory.Read.All", "User.Read.All"
+
+    $globalAdminRole = Get-MgDirectoryRole -Filter "DisplayName eq 'Global Administrator'"
+
+    if ($globalAdminRole) {
+        $TenantGlobalAdmins = Get-MgDirectoryRoleMember -DirectoryRoleId $globalAdminRole.Id |
+        ForEach-Object {
+            [PSCustomObject]@{
+                Source       = "Microsoft Entra ID"
+                Role         = "Global Administrator"
+                Id           = $_.Id
+                DisplayName  = $_.AdditionalProperties.displayName
+                UserPrincipalName = $_.AdditionalProperties.userPrincipalName
+                ObjectType   = $_.AdditionalProperties.'@odata.type'
+            }
+        }
+    }
+}
+catch {
+    $TenantGlobalAdmins = [PSCustomObject]@{
+        Source            = "Microsoft Entra ID"
+        Role              = "Global Administrator"
+        Id                = ""
+        DisplayName       = "ERROR"
+        UserPrincipalName = $_.Exception.Message
+        ObjectType        = ""
+    }
+}
+
+# -----------------------------
+# Export all reports
+# -----------------------------
+$ADPrivilegedMembers |
+    Export-Excel -Path $reportPath -WorksheetName "AD Privileged Groups" -AutoSize -AutoFilter -BoldTopRow -FreezeTopRow
+
+$LocalAdmins |
+    Export-Excel -Path $reportPath -WorksheetName "Local Admins" -AutoSize -AutoFilter -BoldTopRow -FreezeTopRow -Append
+
+$ServiceAccountCandidates |
+    Export-Excel -Path $reportPath -WorksheetName "AD Service Accounts" -AutoSize -AutoFilter -BoldTopRow -FreezeTopRow -Append
+
+$ServiceLogonAccounts |
+    Export-Excel -Path $reportPath -WorksheetName "Service Logons" -AutoSize -AutoFilter -BoldTopRow -FreezeTopRow -Append
+
+$TenantGlobalAdmins |
+    Export-Excel -Path $reportPath -WorksheetName "Tenant Global Admins" -AutoSize -AutoFilter -BoldTopRow -FreezeTopRow -Append
+
+Write-Host "Full privileged access audit completed."
+Write-Host "Report generated at: $reportPath"
